@@ -206,7 +206,65 @@ fn patch_mupdf_sources(build_dir: &Path) -> Result<()> {
         }
     }
 
+    // simddetect.cpp calls getenv("DOTPRODUCT") without including a header
+    // that declares it. libstdc++ (MSYS2 mingw64 and ucrt64) still declares
+    // ::getenv transitively through <string> and <vector>, which params.h
+    // includes. libc++ 23, which MSYS2 clang64 ships, dropped those
+    // transitive includes, so the name is undeclared. wchar.h still declares
+    // _wgetenv, and clang suggests that, then rejects the const char *
+    // argument. Include <cstdlib>, which declares ::getenv. This is upstream
+    // tesseract c822b4f73d0a. It is reapplied to the copied sources, skipped
+    // once that include is already present, and applied again if a later
+    // submodule update drops it.
+    patch_tesseract_simddetect(build_dir)?;
+
     Ok(())
+}
+
+fn patch_tesseract_simddetect(build_dir: &Path) -> Result<()> {
+    let path = build_dir.join("thirdparty/tesseract/src/arch/simddetect.cpp");
+    let Ok(source) = fs::read_to_string(&path) else {
+        println!(
+            "cargo:warning=Unable to patch getenv declaration in {}; file was not found",
+            path.display()
+        );
+        return Ok(());
+    };
+    let source = source.replace("\r\n", "\n");
+
+    if !source.contains("getenv(") || source_includes_getenv_header(&source) {
+        return Ok(());
+    }
+
+    let include = "#include <cstdlib> // for getenv\n";
+    let Some(idx) = source
+        .find("#include <numeric>")
+        .or_else(|| source.find("#include"))
+    else {
+        println!(
+            "cargo:warning=Unable to patch getenv declaration in {}; no include directive was found",
+            path.display()
+        );
+        return Ok(());
+    };
+
+    let mut patched = String::with_capacity(source.len() + include.len());
+    patched.push_str(&source[..idx]);
+    patched.push_str(include);
+    patched.push_str(&source[idx..]);
+
+    fs::write(&path, patched).map_err(|e| format!("Unable to write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn source_includes_getenv_header(source: &str) -> bool {
+    source.lines().any(|line| {
+        let line = line.trim().trim_start_matches('#').trim();
+        line.starts_with("include")
+            && (line.contains("<cstdlib>")
+                || line.contains("<stdlib.h>")
+                || line.contains("\"stdlib.h\""))
+    })
 }
 
 fn build_wrapper(target: &Target) -> Result<()> {
