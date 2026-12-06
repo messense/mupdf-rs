@@ -97,7 +97,8 @@ impl Pixmap {
 
     /// Create an empty pixmap of size and origin.
     ///
-    /// Every sample is initialized to zero.
+    /// Every sample is initialized to zero. `clear` is a different operation:
+    /// with no alpha channel it paints white (`0xff`) rather than leaving zeros.
     pub fn new(
         cs: &Colorspace,
         x: i32,
@@ -659,6 +660,51 @@ mod test {
         let samples = pixmap.samples();
         assert!(samples.iter().all(|x| *x == 0));
         assert_eq!(samples.len(), 100 * 100 * pixmap_cs.n() as usize);
+    }
+
+    /// Locks the sample zeroing in `mupdf_new_pixmap`. A fresh OS page is often
+    /// already zero, so reading a new pixmap can pass even if that memset is
+    /// removed. This poisons a buffer, frees it, and allocates the same size
+    /// again. glibc tcache reuses that block for these sizes, so the new
+    /// pixmap is non-zero unless the memset runs. The empty pixmap has a null
+    /// sample pointer and must not be passed to memset.
+    #[test]
+    fn new_pixmap_samples_are_zero_when_storage_is_reused() {
+        fn assert_zeroed(w: i32, h: i32, alpha: bool, x: i32, y: i32) {
+            let cs = Colorspace::device_rgb();
+            let mut poisoned = Pixmap::new(&cs, x, y, w, h, alpha).unwrap();
+            let len = {
+                let poisoned_samples = poisoned.samples_mut();
+                assert!(!poisoned_samples.is_empty());
+                poisoned_samples.fill(0xA5);
+                poisoned_samples.len()
+            };
+            drop(poisoned);
+
+            let fresh = Pixmap::new(&cs, x, y, w, h, alpha).unwrap();
+            let samples = fresh.samples();
+            assert_eq!(samples.len(), len);
+            assert!(
+                samples.iter().all(|byte| *byte == 0),
+                "Pixmap::new reused uninitialized samples ({w}x{h}, alpha={alpha}, origin=({x}, {y}))"
+            );
+        }
+
+        // 16x16 RGB is 768 bytes, and with alpha 1024 bytes: both sit in
+        // glibc's tcache, which reuses the most recently freed block.
+        for alpha in [false, true] {
+            assert_zeroed(16, 16, alpha, 0, 0);
+        }
+        assert_zeroed(64, 48, true, -3, 5);
+
+        let cs = Colorspace::device_rgb();
+        let via_rect = Pixmap::new_with_rect(&cs, IRect::new(-3, 5, 13, 21), false).unwrap();
+        assert!(via_rect.samples().iter().all(|byte| *byte == 0));
+        let via_wh = Pixmap::new_with_w_h(&cs, 16, 16, true).unwrap();
+        assert!(via_wh.samples().iter().all(|byte| *byte == 0));
+
+        let empty = Pixmap::new_with_w_h(&cs, 0, 10, false).unwrap();
+        assert!(empty.samples().is_empty());
     }
 
     #[test]
